@@ -1,12 +1,29 @@
-streamlit
-pandas
-numpy
-openpyxl
-google-api-python-client
-google-auth
-google-auth-httplib2
-python-dotenv
-bcrypt==4.1.2
-reportlab==4.0.9
-fastapi
-uvicorn[standard]
+# Everest Inventory System — runtime dependencies
+#
+# Versions are pinned with a compatible-release range (~=) so a deploy months
+# from now installs the same majors this release was tested against. The v2
+# file listed bare package names, which meant any upstream major release
+# (pandas 3, streamlit 2) could break production on the next deploy with no
+# code change on our side.
+
+# --- Core application ---
+streamlit~=1.61
+pandas~=3.0
+numpy~=2.4
+
+# --- Spreadsheet / report export ---
+openpyxl~=3.1
+reportlab~=5.0
+
+# --- POS integration API ---
+fastapi~=0.141
+uvicorn[standard]~=0.52
+pydantic~=2.13
+
+# --- Configuration ---
+python-dotenv~=1.2
+
+# --- Google Drive receipt upload (optional feature) ---
+google-api-python-client~=2.0
+google-auth~=2.0
+google-auth-httplib2~=0.2

@@ -33,3 +33,10 @@ uploads/
 
 # Auth Tokens
 token.json
+
+# Test / build artifacts
+.venv/
+.pytest_cache/
+tests/__pycache__/
+*.lock
+data/snapshots/

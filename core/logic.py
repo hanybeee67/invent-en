@@ -1,491 +1,884 @@
-import os
-import pandas as pd
-from datetime import date, datetime
+"""
+Domain logic for the Everest Inventory System.
+=============================================
+
+All inventory reads and writes live here so that the Streamlit UI and the POS
+API server share one implementation and one set of data files.
+
+Design rules this module follows:
+
+* **Paths come from ``config``.** Never recompute a data directory locally --
+  that is what caused the UI and the API to write to different files.
+* **Every mutation is a locked, atomic transaction.** Load, modify and save
+  happen inside ``locked_table`` so concurrent writers cannot clobber each
+  other and a crash cannot truncate a file.
+* **Numbers are coerced before arithmetic.** Values from CSV are strings until
+  proven otherwise.
+* **Recipe grams are converted into the item's own unit** before deduction,
+  and items whose unit cannot be converted are reported rather than guessed.
+"""
+
+from __future__ import annotations
+
 import json
+import os
+from datetime import date, datetime
+from typing import Optional
 
-# ================= Files (Absolute Paths for Persistence) ==================
-# Base Project Directory (Parent of 'core')
-BASE_PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-DATA_DIR = os.path.join(BASE_PROJECT_DIR, "data")
+import pandas as pd
 
-# Ensure data directory exists
-if not os.path.exists(DATA_DIR):
-    os.makedirs(DATA_DIR, exist_ok=True)
+import config
+from config import (
+    BRANCHES,
+    DATA_FILE,
+    HISTORY_FILE,
+    INGREDIENT_MAP_FILE,
+    INV_DB,
+    ITEM_FILE,
+    ORDERS_FILE,
+    PREP_PRICE_FILE,
+    PRICE_DB_FILE,
+    PUR_DB,
+    RECIPE_DB_FILE,
+    SALES_LOG_FILE,
+    VENDOR_FILE,
+    HISTORY_COLUMNS,
+    HISTORY_NUMERIC,
+    INVENTORY_COLUMNS,
+    INVENTORY_NUMERIC,
+    ITEM_DB_COLUMNS,
+    ORDERS_COLUMNS,
+    SALES_LOG_COLUMNS,
+)
+from core import units
+from core.storage import (
+    atomic_write_csv,
+    clean_text,
+    coerce_numeric,
+    ensure_schema,
+    file_lock,
+    locked_table,
+    normalize_table,
+    read_csv_safe,
+)
 
-DATA_FILE = os.path.join(DATA_DIR, "inventory_data.csv")          # 재고 스냅샷
-HISTORY_FILE = os.path.join(DATA_DIR, "stock_history.csv")        # 입출고 로그
-ITEM_FILE = os.path.join(DATA_DIR, "food ingredients.txt")        # 원본 (백업용)
-INV_DB = os.path.join(DATA_DIR, "inventory_db.csv")             # 재고용 DB
-PUR_DB = os.path.join(DATA_DIR, "purchase_db.csv")              # 구매용 DB
-VENDOR_FILE = os.path.join(DATA_DIR, "vendor_mapping.csv")      # 구매처 매핑 DB
-ORDERS_FILE = os.path.join(DATA_DIR, "orders_db.csv")           # 발주(주문) 내역 DB
+# Backwards-compatible alias -- older scripts imported this name from here.
+DATA_DIR = config.BASE_DIR
+robust_read_csv = read_csv_safe
 
-BRANCHES = ["동대문","굿모닝시티","양재","수원영통","동탄","영등포","룸비니"]
+__all__ = [
+    "load_inventory", "save_inventory", "load_history", "save_history",
+    "load_orders", "save_orders", "load_item_db", "save_item_db",
+    "load_vendor_mapping", "get_all_categories", "get_all_units",
+    "get_items_by_category", "get_unit_for_item", "get_vendor_for_item",
+    "group_cart_by_vendor", "confirm_receipt", "record_stock_movement",
+    "upsert_inventory_item", "delete_inventory_item",
+    "get_menu_cost_breakdown", "deduct_by_menu", "get_sales_summary",
+    "get_low_stock_items", "get_available_menus",
+]
 
-def robust_read_csv(file_path, **kwargs):
+
+# ===========================================================================
+# Item master database
+# ===========================================================================
+# Header aliases accepted on import, so a manager can upload a Korean or an
+# English spreadsheet without renaming columns first.
+_CATEGORY_ALIASES = ("category", "cat", "카테고리", "분류")
+_ITEM_ALIASES = ("item", "name", "아이템", "품목", "품명", "재료명")
+_UNIT_ALIASES = ("unit", "단위", "규격")
+_VENDOR_ALIASES = ("vendor", "vender", "supplier", "구매처", "업체", "거래처")
+_PHONE_ALIASES = ("phone", "tel", "contact", "전화번호", "연락처")
+
+
+def _find_column(df: pd.DataFrame, aliases: tuple[str, ...]) -> Optional[str]:
+    """Locate a column by any of its accepted names, case/space insensitive."""
+    lookup = {str(c).strip().lower(): c for c in df.columns}
+    for alias in aliases:
+        if alias in lookup:
+            return lookup[alias]
+    return None
+
+
+def load_item_db(file_path: str) -> list[dict]:
+    """Load an item master file as ``[{category, item, unit}, ...]``.
+
+    Rows missing a category or an item name are dropped, as are stray repeated
+    header rows (a common artefact of copy-pasting from Excel).
     """
-    다양한 인코딩 및 형식을 지원하는 강건한 CSV 읽기 함수.
-    """
-    if not os.path.exists(file_path):
-        return pd.DataFrame()
-        
-    encodings = ['utf-8-sig', 'utf-16', 'cp949', 'latin-1']
-    for enc in encodings:
-        try:
-            # sep=None, engine='python'은 구분자 자동 감지를 위해 사용
-            df = pd.read_csv(file_path, sep=None, engine='python', encoding=enc, **kwargs)
-            return df
-        except (UnicodeDecodeError, UnicodeError):
-            continue
-        except Exception:
-            # 인코딩 외의 에러(예: 빈 파일)일 경우 다음으로 넘어가거나 빈 DF 반환
-            continue
-            
-    # 모든 인코딩 실패 시 최후의 방법 (바이트 무시)
-    try:
-        return pd.read_csv(file_path, sep=None, engine='python', encoding='utf-8', errors='ignore', **kwargs)
-    except:
-        return pd.DataFrame()
-
-def load_item_db(file_path):
-    """
-    아이템 DB 로드 (robust_read_csv 사용)
-    """
-    items = []
-    df = robust_read_csv(file_path)
-    
+    df = read_csv_safe(file_path)
     if df.empty or len(df.columns) < 2:
-        return items
-        
-    try:
-        col_map = {c.lower().strip(): c for c in df.columns}
-        cat_col = next((col_map[k] for k in ["category", "cat", "카테고리"] if k in col_map), df.columns[0])
-        item_col = next((col_map[k] for k in ["item", "name", "아이템", "품목"] if k in col_map), df.columns[1] if len(df.columns) > 1 else None)
-        unit_col = next((col_map[k] for k in ["unit", "단위"] if k in col_map), df.columns[2] if len(df.columns) > 2 else None)
-        
-        for _, row in df.iterrows():
-            cat = str(row[cat_col]).strip() if cat_col and cat_col in df.columns else ""
-            name = str(row[item_col]).strip() if item_col and item_col in df.columns else ""
-            unit = str(row[unit_col]).strip() if unit_col and unit_col in df.columns else ""
-            if cat and name and cat.lower() not in ["category", "카테고리"]:
-                items.append({"category": cat, "item": name, "unit": unit})
-    except Exception as e:
-        print(f"Error parsing items in {file_path}: {e}")
-        
+        return []
+
+    cat_col = _find_column(df, _CATEGORY_ALIASES) or df.columns[0]
+    item_col = _find_column(df, _ITEM_ALIASES) or df.columns[1]
+    unit_col = _find_column(df, _UNIT_ALIASES)
+    if unit_col is None and len(df.columns) > 2:
+        unit_col = df.columns[2]
+
+    items: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+    for _, row in df.iterrows():
+        category = clean_text(row.get(cat_col))
+        name = clean_text(row.get(item_col))
+        unit = clean_text(row.get(unit_col)) if unit_col else ""
+
+        if not category or not name:
+            continue
+        if category.lower() in _CATEGORY_ALIASES:  # repeated header row
+            continue
+
+        key = (category, name)
+        if key in seen:  # duplicate item -- keep the first definition
+            continue
+        seen.add(key)
+
+        items.append({"category": category, "item": name, "unit": unit})
     return items
 
-def save_item_db(file_path, items):
-    """
-    아이템 DB 저장 (items: list of dicts)
-    """
+
+def save_item_db(file_path: str, items: list[dict]) -> tuple[bool, str]:
+    """Persist an item master list atomically."""
     try:
-        # Convert list of dicts back to DataFrame
-        df = pd.DataFrame(items)
-        # Ensure column order matches standard if possible, otherwise just save
-        if not df.empty:
-            # Standardize columns for saving: Category, Item, Unit
-            # Map back to standard names if needed, or just save keys as headers
-            # keys are 'category', 'item', 'unit'
-            df = df[['category', 'item', 'unit']] 
-        
-        df.to_csv(file_path, index=False, encoding="utf-8-sig")
+        df = pd.DataFrame(items or [], columns=["category", "item", "unit"])
+        df.columns = ITEM_DB_COLUMNS
+        atomic_write_csv(df, file_path)
         return True, "Success"
-    except Exception as e:
-        return False, str(e)
+    except Exception as exc:
+        return False, str(exc)
 
-def load_vendor_mapping():
-    mapping = {}
-    df = robust_read_csv(VENDOR_FILE)
-    if not df.empty:
-        try:
-            # 컬럼명 정규화
-            col_map = {c.lower().strip(): c for c in df.columns}
-            cat_col = next((col_map[k] for k in ["category", "카테고리"] if k in col_map), df.columns[0])
-            item_col = next((col_map[k] for k in ["item", "name", "아이템", "품목"] if k in col_map), None) # Item 컬럼 추가
-            vendor_col = next((col_map[k] for k in ["vendor", "구매처", "업체"] if k in col_map), df.columns[2] if len(df.columns) > 2 else None)
-            phone_col = next((col_map[k] for k in ["phone", "전화번호", "연락처"] if k in col_map), df.columns[3] if len(df.columns) > 3 else None)
-            
-            for _, row in df.iterrows():
-                cat = str(row[cat_col]).strip()
-                item = str(row[item_col]).strip() if item_col else "" # Item 값 읽기
-                vendor = str(row[vendor_col]).strip() if vendor_col else ""
-                phone = str(row[phone_col]).strip() if phone_col else ""
-                
-                # 키를 (Category, Item)으로 변경. Item이 없으면 포괄적인 Category 룰로 쓸 수도 있겠으나,
-                # 사용자 요청은 아이템별 매핑이므로 (cat, item)을 키로 잡음.
-                if cat and item:
-                    mapping[(cat, item)] = {"vendor": vendor, "phone": phone}
-                elif cat and not item: 
-                     # 혹시 Item 없이 카테고리만 있는 경우 'ALL' 키(또는 빈 문자열)로 처리하여 fallback 가능하게?
-                     # 일단 명확성을 위해 (cat, "") 키로 저장
-                     mapping[(cat, "")] = {"vendor": vendor, "phone": phone}
-        except Exception as e:
-            print(f"Error parsing vendors: {e}")
-    return mapping
 
-def get_all_categories(file_path):
+def get_all_categories(file_path: str) -> list[str]:
+    """Sorted unique categories in an item master file."""
+    return sorted({i["category"] for i in load_item_db(file_path) if i["category"]})
+
+
+def get_all_units(file_path: str) -> list[str]:
+    """Sorted unique units in an item master file."""
+    return sorted({i["unit"] for i in load_item_db(file_path) if i["unit"]})
+
+
+def get_items_by_category(file_path: str, category: str) -> list[str]:
+    """Sorted item names within one category."""
+    return sorted(
+        i["item"] for i in load_item_db(file_path) if i["category"] == category
+    )
+
+
+def get_unit_for_item(file_path: str, category: str, item: str) -> str:
+    """Registered unit for an item, or '' when unknown.
+
+    Falls back to a name-only match so a category rename does not strand the
+    unit lookup.
+    """
     db = load_item_db(file_path)
-    return sorted(set([i["category"] for i in db]))
-
-def get_all_units(file_path):
-    db = load_item_db(file_path)
-    return sorted(set([i["unit"] for i in db if i["unit"]]))
-
-def get_items_by_category(file_path, category):
-    db = load_item_db(file_path)
-    return sorted([i["item"] for i in db if i["category"] == category])
-
-def get_unit_for_item(file_path, category, item):
-    db = load_item_db(file_path)
-    for i in db:
-        if i["category"] == category and i["item"] == item:
-            return i["unit"]
+    for entry in db:
+        if entry["category"] == category and entry["item"] == item:
+            return entry["unit"]
+    for entry in db:
+        if entry["item"] == item:
+            return entry["unit"]
     return ""
 
-# ================= Data Load / Save ==================
-def load_inventory():
-    df = robust_read_csv(DATA_FILE)
-    expected = ["Branch","Item","Category","Unit","CurrentQty","MinQty","Note","Date"]
+
+# ===========================================================================
+# Vendor mapping
+# ===========================================================================
+def load_vendor_mapping() -> dict[tuple[str, str], dict]:
+    """Map ``(category, item) -> {vendor, phone}``.
+
+    A row with a category but no item is stored under ``(category, "")`` and
+    acts as a catch-all for that whole category.
+    """
+    df = read_csv_safe(VENDOR_FILE)
     if df.empty:
-        return pd.DataFrame(columns=expected)
-    
-    # 필요한 컬럼 보장
-    for col in expected:
-        if col not in df.columns:
-            df[col] = ""
-    return df[expected]
+        return {}
 
-def save_inventory(df):
-    df.to_csv(DATA_FILE, index=False, encoding="utf-8-sig")
+    cat_col = _find_column(df, _CATEGORY_ALIASES) or df.columns[0]
+    item_col = _find_column(df, _ITEM_ALIASES)
+    vendor_col = _find_column(df, _VENDOR_ALIASES)
+    phone_col = _find_column(df, _PHONE_ALIASES)
 
-def load_history():
-    df = robust_read_csv(HISTORY_FILE)
-    expected = ["Date","Branch","Category","Item","Unit","Type","Qty"]
-    if df.empty:
-        return pd.DataFrame(columns=expected)
-        
-    for col in expected:
-        if col not in df.columns:
-            df[col] = ""
-    return df[expected]
+    mapping: dict[tuple[str, str], dict] = {}
+    for _, row in df.iterrows():
+        category = clean_text(row.get(cat_col))
+        item = clean_text(row.get(item_col)) if item_col else ""
+        vendor = clean_text(row.get(vendor_col)) if vendor_col else ""
+        phone = clean_text(row.get(phone_col)) if phone_col else ""
 
-def save_history(df):
-    df.to_csv(HISTORY_FILE, index=False, encoding="utf-8-sig")
+        if not category and not item:
+            continue
+        mapping[(category, item)] = {"vendor": vendor, "phone": phone}
+    return mapping
 
-def load_orders():
-    df = robust_read_csv(ORDERS_FILE)
-    expected = ["OrderId", "Date", "Branch", "Vendor", "Items", "Status", "CreatedDate"]
-    if df.empty:
-        return pd.DataFrame(columns=expected)
-    for col in expected:
-        if col not in df.columns:
-            df[col] = ""
-    return df[expected]
 
-def save_orders(df):
-    df.to_csv(ORDERS_FILE, index=False, encoding="utf-8-sig")
+def get_vendor_for_item(mapping: dict, category: str, item: str) -> dict:
+    """Resolve a vendor: exact item match, then category catch-all, then none."""
+    if (category, item) in mapping:
+        return mapping[(category, item)]
+    if (category, "") in mapping:
+        return mapping[(category, "")]
+    return {"vendor": "미지정 (Unknown)", "phone": ""}
 
-# Helper to get purchase logic helpers
-def get_vendor_for_item(mapping, category, item):
+
+def group_cart_by_vendor(cart_items: dict, vendor_map: dict) -> dict:
+    """Group a purchase cart by vendor for per-vendor order messages.
+
+    ``cart_items`` maps ``(category, item) -> qty``. The unit lookup loads the
+    item database once for the whole cart rather than once per line.
     """
-    Vendor mapping logic from map: (cat, item) -> (cat, "") -> default
-    """
-    key = (category, item)
-    if key in mapping:
-        return mapping[key]
-    key_broad = (category, "")
-    if key_broad in mapping:
-        return mapping[key_broad]
-    return {"vendor": "Unknown", "phone": ""}
+    unit_lookup = {
+        (e["category"], e["item"]): e["unit"] for e in load_item_db(PUR_DB)
+    }
 
-def group_cart_by_vendor(cart_items, vendor_map):
-    """
-    cart_items: { (cat, item): qty, ... }
-    Returns: { vendor_name: { 'phone': str, 'items': [ {item, qty, unit, cat}, ... ] } }
-    """
-    grouped = {}
-    
-    for (cat, item_name), qty in cart_items.items():
-        if qty <= 0: continue
-        
-        info = get_vendor_for_item(vendor_map, cat, item_name)
-        v_name = info["vendor"]
-        v_phone = info["phone"]
-        
-        if v_name not in grouped:
-            grouped[v_name] = {"phone": v_phone, "items": []}
-            
-        # Unit lookup (could pass DB or just assume known - simplified below, might need unit lookup)
-        # In logic.py we can just call helper. For efficiency, maybe load once. 
-        # But for valid unit we need db.
-        unit = get_unit_for_item(PUR_DB, cat, item_name)
-        
-        grouped[v_name]["items"].append({
-            "cat": cat,
-            "item": item_name,
-            "qty": qty,
-            "unit": unit
-        })
+    grouped: dict[str, dict] = {}
+    for (category, item_name), qty in cart_items.items():
+        if float(qty) <= 0:
+            continue
+
+        info = get_vendor_for_item(vendor_map, category, item_name)
+        vendor = info["vendor"]
+        grouped.setdefault(vendor, {"phone": info["phone"], "items": []})
+        grouped[vendor]["items"].append(
+            {
+                "cat": category,
+                "item": item_name,
+                "qty": float(qty),
+                "unit": unit_lookup.get((category, item_name), ""),
+            }
+        )
     return grouped
 
-def confirm_receipt(order_id, confirmed_items_list):
+
+# ===========================================================================
+# Core tables
+# ===========================================================================
+def load_inventory() -> pd.DataFrame:
+    """Current stock on hand, with numeric quantity columns guaranteed."""
+    return normalize_table(read_csv_safe(DATA_FILE), INVENTORY_COLUMNS,
+                          INVENTORY_NUMERIC)
+
+
+def save_inventory(df: pd.DataFrame) -> None:
+    """Persist stock on hand atomically."""
+    atomic_write_csv(ensure_schema(df, INVENTORY_COLUMNS), DATA_FILE)
+
+
+def load_history() -> pd.DataFrame:
+    """IN/OUT movement log, with a numeric Qty column guaranteed."""
+    return normalize_table(read_csv_safe(HISTORY_FILE), HISTORY_COLUMNS,
+                          HISTORY_NUMERIC)
+
+
+def save_history(df: pd.DataFrame) -> None:
+    """Persist the movement log atomically."""
+    atomic_write_csv(ensure_schema(df, HISTORY_COLUMNS), HISTORY_FILE)
+
+
+def load_orders() -> pd.DataFrame:
+    """Purchase orders."""
+    return normalize_table(read_csv_safe(ORDERS_FILE), ORDERS_COLUMNS)
+
+
+def save_orders(df: pd.DataFrame) -> None:
+    """Persist purchase orders atomically."""
+    atomic_write_csv(ensure_schema(df, ORDERS_COLUMNS), ORDERS_FILE)
+
+
+def _inventory_mask(df: pd.DataFrame, branch: str, item: str, category: str = ""):
+    """Row selector for one stock line.
+
+    Category is included when supplied, because the same item name can legally
+    exist under two categories. When the caller does not know the category
+    (the POS only sends an ingredient name) we match on branch + item alone.
     """
-    Handles the confirmation of an order receipt.
-    1. Updates Inventory (CurrentQty += ReceivedQty)
-    2. Logs to History
-    3. Updates Order Status to 'Completed'
-    
-    confirmed_items_list: List of dicts [{'cat', 'item', 'qty', 'unit'}, ...] (Modified quantities)
+    mask = (df["Branch"].astype(str) == str(branch)) & (
+        df["Item"].astype(str) == str(item)
+    )
+    if category:
+        mask &= df["Category"].astype(str) == str(category)
+    return mask
+
+
+def _append_history_row(hist_df: pd.DataFrame, row: dict) -> pd.DataFrame:
+    """Append one movement row.
+
+    Uses ``concat`` rather than ``df.loc[len(df)]`` -- positional assignment
+    corrupts the frame whenever the index is not a clean 0..n-1 range, which
+    happens as soon as any row has been filtered or deleted.
+    """
+    return pd.concat(
+        [hist_df, pd.DataFrame([row], columns=HISTORY_COLUMNS)], ignore_index=True
+    )
+
+
+# ===========================================================================
+# Stock mutations
+# ===========================================================================
+def upsert_inventory_item(
+    branch: str,
+    category: str,
+    item: str,
+    unit: str,
+    current_qty: float,
+    min_qty: float,
+    note: str = "",
+    on_date: Optional[str] = None,
+) -> tuple[bool, str]:
+    """Create or update a single stock line. Returns ``(ok, message)``."""
+    branch, category, item = clean_text(branch), clean_text(category), clean_text(item)
+    if not branch or not category or not item:
+        return False, "지점·카테고리·품목명은 필수 입력입니다."
+
+    try:
+        current_qty = float(current_qty)
+        min_qty = float(min_qty)
+    except (TypeError, ValueError):
+        return False, "수량은 숫자여야 합니다."
+
+    if current_qty < 0 and not config.ALLOW_NEGATIVE_STOCK:
+        return False, "재고 수량은 0 이상이어야 합니다."
+
+    stamp = on_date or str(date.today())
+
+    try:
+        with locked_table(DATA_FILE, INVENTORY_COLUMNS) as box:
+            df = normalize_table(box[0], INVENTORY_COLUMNS, INVENTORY_NUMERIC)
+            mask = _inventory_mask(df, branch, item, category)
+
+            if mask.any():
+                # Assign column by column: a list assigned to a multi-column
+                # .loc selection is broadcast per-row by pandas and misaligns
+                # as soon as more than one row matches.
+                df.loc[mask, "CurrentQty"] = current_qty
+                df.loc[mask, "MinQty"] = min_qty
+                df.loc[mask, "Note"] = clean_text(note)
+                df.loc[mask, "Date"] = stamp
+                df.loc[mask, "Unit"] = clean_text(unit)
+                action = "수정"
+            else:
+                new_row = pd.DataFrame(
+                    [[branch, item, category, clean_text(unit), current_qty,
+                      min_qty, clean_text(note), stamp]],
+                    columns=INVENTORY_COLUMNS,
+                )
+                df = pd.concat([df, new_row], ignore_index=True)
+                action = "등록"
+            box[0] = df
+        return True, f"{item} {action} 완료"
+    except Exception as exc:
+        return False, f"저장 실패: {exc}"
+
+
+def delete_inventory_item(branch: str, category: str, item: str) -> tuple[bool, str]:
+    """Remove one stock line. The movement history is deliberately kept."""
+    try:
+        with locked_table(DATA_FILE, INVENTORY_COLUMNS) as box:
+            df = box[0]
+            mask = _inventory_mask(df, branch, item, category)
+            if not mask.any():
+                return False, "삭제할 품목을 찾을 수 없습니다."
+            box[0] = df[~mask].reset_index(drop=True)
+        return True, f"{item} 삭제 완료"
+    except Exception as exc:
+        return False, f"삭제 실패: {exc}"
+
+
+def record_stock_movement(
+    branch: str,
+    category: str,
+    item: str,
+    unit: str,
+    movement_type: str,
+    qty: float,
+    on_date: Optional[str] = None,
+) -> tuple[bool, str]:
+    """Record an IN or OUT movement and apply it to stock in one transaction.
+
+    Both the history log and the stock table are written, and the stock table
+    is only written after the arithmetic succeeds, so the two cannot disagree.
+    """
+    movement_type = str(movement_type).upper().strip()
+    if movement_type not in ("IN", "OUT"):
+        return False, "입출고 구분은 IN 또는 OUT 이어야 합니다."
+
+    try:
+        qty = float(qty)
+    except (TypeError, ValueError):
+        return False, "수량은 숫자여야 합니다."
+
+    if qty <= 0:
+        return False, "수량은 0보다 커야 합니다."
+
+    branch, category, item = clean_text(branch), clean_text(category), clean_text(item)
+    if not branch or not item:
+        return False, "지점과 품목명은 필수 입력입니다."
+
+    stamp = on_date or str(date.today())
+
+    # One lock covering both tables, taken in a fixed order (inventory then
+    # history) everywhere in this module so two callers can never deadlock.
+    try:
+        with file_lock(DATA_FILE):
+            inv = normalize_table(
+                read_csv_safe(DATA_FILE), INVENTORY_COLUMNS, INVENTORY_NUMERIC
+            )
+            mask = _inventory_mask(inv, branch, item, category)
+
+            if mask.any():
+                current = float(inv.loc[mask, "CurrentQty"].iloc[0])
+                new_qty = current + qty if movement_type == "IN" else current - qty
+
+                if new_qty < 0 and not config.ALLOW_NEGATIVE_STOCK:
+                    return False, (
+                        f"재고 부족: 현재 {current:g}{unit} 보유, "
+                        f"{qty:g}{unit} 출고 불가."
+                    )
+
+                inv.loc[mask, "CurrentQty"] = new_qty
+                inv.loc[mask, "Date"] = stamp
+            elif movement_type == "IN":
+                new_row = pd.DataFrame(
+                    [[branch, item, category, clean_text(unit), qty, 0, "", stamp]],
+                    columns=INVENTORY_COLUMNS,
+                )
+                inv = pd.concat([inv, new_row], ignore_index=True)
+                new_qty = qty
+            else:
+                return False, (
+                    f"'{item}' 재고가 등록되어 있지 않아 출고할 수 없습니다. "
+                    "먼저 재고를 등록하세요."
+                )
+
+            hist = normalize_table(
+                read_csv_safe(HISTORY_FILE), HISTORY_COLUMNS, HISTORY_NUMERIC
+            )
+            hist = _append_history_row(
+                hist,
+                {
+                    "Date": stamp, "Branch": branch, "Category": category,
+                    "Item": item, "Unit": clean_text(unit),
+                    "Type": movement_type, "Qty": qty,
+                },
+            )
+
+            atomic_write_csv(inv, DATA_FILE)
+            atomic_write_csv(hist, HISTORY_FILE)
+
+        return True, f"{item} {movement_type} {qty:g}{unit} 처리 완료 (현재 {new_qty:g})"
+    except Exception as exc:
+        return False, f"처리 실패: {exc}"
+
+
+def confirm_receipt(order_id: str, confirmed_items_list: list[dict]) -> tuple[bool, str]:
+    """Receive a purchase order into stock.
+
+    Adds each received quantity to stock, logs an IN movement, and marks the
+    order Completed -- all inside one lock, so a crash cannot leave stock
+    credited against an order still showing as pending.
+
+    Receiving is refused if the order is already Completed, which makes a
+    double-tap on the confirm button harmless.
     """
     try:
-        inv_df = load_inventory()
-        hist_df = load_history()
-        orders_df = load_orders()
-        
-        # Get Order Info for History
-        order_row = orders_df[orders_df["OrderId"] == order_id]
-        if order_row.empty:
-            return False, "Order not found"
-        
-        o_branch = order_row.iloc[0]["Branch"]
-        today_str = str(date.today())
-        
-        # 1. Update Inventory & History
-        for item_data in confirmed_items_list:
-            cat = item_data['cat']
-            i_name = item_data['item']
-            qty = float(item_data['qty'])
-            unit = item_data['unit']
-            
-            if qty > 0:
-                # History
-                hist_df.loc[len(hist_df)] = [
-                    today_str, o_branch, cat, i_name, unit, "IN", qty
-                ]
-                
-                # Inventory
-                mask = (inv_df["Branch"] == o_branch) & (inv_df["Item"] == i_name) & (inv_df["Category"] == cat)
+        with file_lock(DATA_FILE):
+            orders = normalize_table(read_csv_safe(ORDERS_FILE), ORDERS_COLUMNS)
+            order_rows = orders[orders["OrderId"].astype(str) == str(order_id)]
+            if order_rows.empty:
+                return False, "발주 내역을 찾을 수 없습니다."
+            if str(order_rows.iloc[0]["Status"]) == "Completed":
+                return False, "이미 입고 확정된 발주입니다."
+
+            branch = clean_text(order_rows.iloc[0]["Branch"])
+            stamp = str(date.today())
+
+            inv = normalize_table(
+                read_csv_safe(DATA_FILE), INVENTORY_COLUMNS, INVENTORY_NUMERIC
+            )
+            hist = normalize_table(
+                read_csv_safe(HISTORY_FILE), HISTORY_COLUMNS, HISTORY_NUMERIC
+            )
+
+            received = 0
+            for entry in confirmed_items_list:
+                category = clean_text(entry.get("cat"))
+                item = clean_text(entry.get("item"))
+                unit = clean_text(entry.get("unit"))
+                try:
+                    qty = float(entry.get("qty") or 0)
+                except (TypeError, ValueError):
+                    continue
+                if qty <= 0 or not item:
+                    continue
+
+                mask = _inventory_mask(inv, branch, item, category)
                 if mask.any():
-                    current_qty = float(inv_df.loc[mask, "CurrentQty"].values[0])
-                    inv_df.loc[mask, "CurrentQty"] = current_qty + qty
-                else:
-                    # New Item
-                    new_row = pd.DataFrame(
-                        [[o_branch, i_name, cat, unit, qty, 0, "", today_str]],
-                        columns=["Branch","Item","Category","Unit","CurrentQty","MinQty","Note","Date"]
+                    inv.loc[mask, "CurrentQty"] = (
+                        float(inv.loc[mask, "CurrentQty"].iloc[0]) + qty
                     )
-                    inv_df = pd.concat([inv_df, new_row], ignore_index=True)
-        
-        # 2. Update Order
-        orders_df.loc[orders_df["OrderId"] == order_id, "Items"] = json.dumps(confirmed_items_list, ensure_ascii=False)
-        orders_df.loc[orders_df["OrderId"] == order_id, "Status"] = "Completed"
-        
-        # 3. Save All
-        save_inventory(inv_df)
-        save_history(hist_df)
-        save_orders(orders_df)
-        
-        return True, "Inventory Updated Successfully"
-        
-    except Exception as e:
-        return False, str(e)
+                    inv.loc[mask, "Date"] = stamp
+                else:
+                    inv = pd.concat(
+                        [inv, pd.DataFrame(
+                            [[branch, item, category, unit, qty, 0, "", stamp]],
+                            columns=INVENTORY_COLUMNS)],
+                        ignore_index=True,
+                    )
+
+                hist = _append_history_row(
+                    hist,
+                    {"Date": stamp, "Branch": branch, "Category": category,
+                     "Item": item, "Unit": unit, "Type": "IN", "Qty": qty},
+                )
+                received += 1
+
+            orders.loc[orders["OrderId"].astype(str) == str(order_id), "Items"] = (
+                json.dumps(confirmed_items_list, ensure_ascii=False)
+            )
+            orders.loc[
+                orders["OrderId"].astype(str) == str(order_id), "Status"
+            ] = "Completed"
+
+            atomic_write_csv(inv, DATA_FILE)
+            atomic_write_csv(hist, HISTORY_FILE)
+            atomic_write_csv(orders, ORDERS_FILE)
+
+        return True, f"입고 확정 완료 ({received}개 품목 재고 반영)"
+    except Exception as exc:
+        return False, f"입고 처리 실패: {exc}"
 
 
-# ================= 레시피-재고-원가 통합 연동 ==================
+# ===========================================================================
+# Recipe / cost integration
+# ===========================================================================
+def _load_integration_tables() -> tuple[pd.DataFrame, dict, dict, dict]:
+    """Load recipe, ingredient-name mapping, and the two price tables."""
+    recipe_db = read_csv_safe(RECIPE_DB_FILE)
+    mapping_df = read_csv_safe(INGREDIENT_MAP_FILE)
+    price_db = read_csv_safe(PRICE_DB_FILE)
+    prep_db = read_csv_safe(PREP_PRICE_FILE)
 
-RECIPE_DB_FILE       = os.path.join(DATA_DIR, "recipe_db.csv")
-INGREDIENT_MAP_FILE  = os.path.join(DATA_DIR, "ingredient_mapping_final.csv")
-PRICE_DB_FILE        = os.path.join(DATA_DIR, "ingredient_price_db.csv")
-PREP_PRICE_FILE      = os.path.join(DATA_DIR, "prep_price_db.csv")
-SALES_LOG_FILE       = os.path.join(DATA_DIR, "sales_log.csv")
-
-
-def _load_integration_tables():
-    """레시피·매핑·단가 테이블을 메모리에 로드해 dict 반환."""
-    recipe_db   = robust_read_csv(RECIPE_DB_FILE)
-    mapping_df  = robust_read_csv(INGREDIENT_MAP_FILE)
-    price_db    = robust_read_csv(PRICE_DB_FILE)
-    prep_db     = robust_read_csv(PREP_PRICE_FILE)
-
-    mapping = {}
-    if not mapping_df.empty:
-        for _, r in mapping_df.iterrows():
-            cost_name = str(r.get('원가DB_재료명', ''))
-            cost_name = '' if cost_name in ('nan', 'NaN', 'None') else cost_name.strip()
-            mapping[str(r['레시피북_재료명']).strip()] = {
-                'cost_name': cost_name,
-                'type': str(r.get('타입', 'ingredient')).strip()
+    mapping: dict[str, dict] = {}
+    if not mapping_df.empty and "레시피북_재료명" in mapping_df.columns:
+        for _, row in mapping_df.iterrows():
+            recipe_name = clean_text(row.get("레시피북_재료명"))
+            if not recipe_name:
+                continue
+            mapping[recipe_name] = {
+                "cost_name": clean_text(row.get("원가DB_재료명")),
+                "type": clean_text(row.get("타입")) or "ingredient",
             }
 
-    price_dict = {}
-    if not price_db.empty:
-        for _, r in price_db.iterrows():
-            price_dict[str(r['Item']).strip()] = float(r.get('PricePerG', 0) or 0)
+    def _price_table(df: pd.DataFrame, name_col: str, price_col: str) -> dict:
+        table: dict[str, float] = {}
+        if df.empty or name_col not in df.columns:
+            return table
+        prices = pd.to_numeric(df.get(price_col), errors="coerce").fillna(0.0)
+        for name, price in zip(df[name_col], prices):
+            key = clean_text(name)
+            if key:
+                table[key] = float(price)
+        return table
 
-    prep_dict = {}
-    if not prep_db.empty:
-        for _, r in prep_db.iterrows():
-            prep_dict[str(r['prep_name']).strip()] = float(r.get('price_per_g', 0) or 0)
+    price_dict = _price_table(price_db, "Item", "PricePerG")
+    prep_dict = _price_table(prep_db, "prep_name", "price_per_g")
 
     return recipe_db, mapping, price_dict, prep_dict
 
 
 def get_menu_cost_breakdown(menu_name: str, servings: int = 1) -> tuple:
-    """
-    메뉴명 + 인분수 → 원가 상세 내역 반환.
+    """Cost breakdown for ``servings`` of ``menu_name``.
 
-    Returns:
-        (items: list[dict], total_cost: float)
-        items 각 항목: ingredient / mapped / qty_g / price_per_g / cost / type
-        실패 시: (None, 에러메시지)
+    Returns ``(items, total_cost)`` on success, or ``(None, error_message)``.
+    Each item carries ``qty_g`` so callers can convert into stock units.
     """
+    try:
+        servings = int(servings)
+    except (TypeError, ValueError):
+        return None, "인분 수는 정수여야 합니다."
+    if servings <= 0:
+        return None, "인분 수는 1 이상이어야 합니다."
+
     recipe_db, mapping, price_dict, prep_dict = _load_integration_tables()
     if recipe_db.empty:
-        return None, "recipe_db.csv 파일을 찾을 수 없습니다"
+        return None, f"레시피 파일을 찾을 수 없습니다: {RECIPE_DB_FILE}"
+    if "menu" not in recipe_db.columns:
+        return None, "레시피 파일 형식 오류: 'menu' 컬럼이 없습니다."
 
-    menu_df = recipe_db[recipe_db['menu'] == menu_name]
+    menu_df = recipe_db[recipe_db["menu"].astype(str).str.strip() == str(menu_name).strip()]
     if menu_df.empty:
-        return None, f"'{menu_name}' 메뉴를 레시피북에서 찾을 수 없습니다"
+        return None, f"'{menu_name}' 메뉴를 레시피북에서 찾을 수 없습니다."
 
-    items, total_cost = [], 0.0
+    items: list[dict] = []
+    total_cost = 0.0
+
     for _, row in menu_df.iterrows():
-        ing  = str(row['ingredient']).strip()
-        qty  = float(row['qty_per_serving_g']) * servings
-
-        info      = mapping.get(ing, {'cost_name': ing, 'type': 'ingredient'})
-        cost_name = info['cost_name']
-        ing_type  = info['type']
-
-        if ing_type == 'skip':
+        ingredient = clean_text(row.get("ingredient"))
+        if not ingredient:
             continue
 
-        if ing_type == 'zero' or not cost_name:
-            items.append({'ingredient': ing, 'mapped': cost_name or '-',
-                          'qty_g': qty, 'price_per_g': 0, 'cost': 0, 'type': 'zero'})
+        qty_raw = pd.to_numeric(row.get("qty_per_serving_g"), errors="coerce")
+        if pd.isna(qty_raw):
+            continue
+        qty_g = float(qty_raw) * servings
+
+        info = mapping.get(ingredient, {"cost_name": ingredient, "type": "ingredient"})
+        cost_name = info["cost_name"]
+        ing_type = info["type"]
+
+        if ing_type == "skip":
             continue
 
-        price = prep_dict.get(cost_name, 0) if ing_type == 'prep' else price_dict.get(cost_name, 0)
-        cost  = round(qty * price, 1)
+        if ing_type == "zero" or not cost_name:
+            items.append({
+                "ingredient": ingredient, "mapped": cost_name or "-",
+                "qty_g": qty_g, "price_per_g": 0.0, "cost": 0.0, "type": "zero",
+            })
+            continue
+
+        price = (
+            prep_dict.get(cost_name, 0.0)
+            if ing_type == "prep"
+            else price_dict.get(cost_name, 0.0)
+        )
+        cost = round(qty_g * price, 1)
         total_cost += cost
-        items.append({'ingredient': ing, 'mapped': cost_name,
-                      'qty_g': qty, 'price_per_g': price, 'cost': cost, 'type': ing_type})
+        items.append({
+            "ingredient": ingredient, "mapped": cost_name, "qty_g": qty_g,
+            "price_per_g": price, "cost": cost, "type": ing_type,
+        })
 
     return items, round(total_cost, 1)
 
 
-def deduct_by_menu(menu_name: str, servings: int, branch: str,
-                   sale_price: float = 0) -> tuple:
-    """
-    메뉴 판매 시 재고 차감 + 매출·원가 기록.
+def deduct_by_menu(
+    menu_name: str,
+    servings: int,
+    branch: str,
+    sale_price: float = 0,
+    ref_id: Optional[str] = None,
+) -> tuple[bool, str, list[str]]:
+    """Deduct stock for a menu sale and record the sale.
 
-    1. 레시피 조회 → 인분수 × 사용량 계산
-    2. 재고 OUT 기록 (ingredient 타입만, 재고DB에 등록된 품목만)
-    3. 최소 수량 미달 품목 알림 목록 반환
-    4. sales_log.csv 에 판매·원가 기록
+    Returns ``(ok, message, alerts)``.
 
-    Returns:
-        (success: bool, message: str, alerts: list[str])
-        alerts: 재고 부족 품목 리스트
+    Two correctness points that the previous version got wrong:
+
+    * **Units.** Recipes are in grams; stock is in the item's own unit. Each
+      line is converted with :mod:`core.units` before being subtracted. Items
+      whose unit cannot be converted (box, ea, pack, blank) are *not* deducted
+      -- they are returned in ``alerts`` for manual handling, because
+      subtracting grams from a box count silently destroys the number.
+
+    * **Atomicity.** Stock, history and the sales log are written together
+      under one lock, so a failure cannot deduct stock without recording the
+      sale (or vice versa).
+
+    ``ref_id`` makes the call idempotent: if a POS retries a request after a
+    timeout, the second attempt is recognised and ignored instead of deducting
+    the same sale twice.
     """
     items, total_cost = get_menu_cost_breakdown(menu_name, servings)
     if items is None:
-        return False, total_cost, []
+        return False, str(total_cost), []
 
-    inv_df   = load_inventory()
-    hist_df  = load_history()
-    today    = str(date.today())
-    alerts   = []
+    branch = clean_text(branch)
+    if branch not in BRANCHES:
+        return False, f"알 수 없는 지점: '{branch}'", []
 
-    for item in items:
-        if item['type'] not in ('ingredient',):   # zero/prep/skip 은 재고 차감 안 함
-            continue
-        i_name = item['mapped']
-        qty    = item['qty_g']
+    stamp = str(date.today())
+    alerts: list[str] = []
 
-        # 재고 DB에서 해당 지점·품목 찾기
-        mask = (inv_df['Branch'] == branch) & (inv_df['Item'] == i_name)
-        if not mask.any():
-            continue   # 등록되지 않은 품목은 스킵
-
-        cur_qty = float(inv_df.loc[mask, 'CurrentQty'].values[0])
-        min_qty = float(inv_df.loc[mask, 'MinQty'].values[0]) if inv_df.loc[mask, 'MinQty'].values[0] else 0
-        new_qty = max(cur_qty - qty, 0)
-
-        inv_df.loc[mask, 'CurrentQty'] = new_qty
-        inv_df.loc[mask, 'Date'] = today
-
-        # 최소 수량 미달 체크
-        if new_qty <= min_qty:
-            unit = inv_df.loc[mask, 'Unit'].values[0]
-            alerts.append(f"{i_name} ({new_qty:.0f}{unit} / 최소 {min_qty:.0f}{unit})")
-
-        # 입출고 기록
-        cat  = inv_df.loc[mask, 'Category'].values[0]
-        unit = inv_df.loc[mask, 'Unit'].values[0]
-        hist_df.loc[len(hist_df)] = [today, branch, cat, i_name, unit, 'OUT', qty]
-
-    # 판매 로그 저장
-    _append_sales_log(menu_name, servings, branch, sale_price, total_cost, today)
-
-    save_inventory(inv_df)
-    save_history(hist_df)
-
-    msg = (f"{menu_name} {servings}인분 판매 처리 완료 | "
-           f"식재료 원가 {total_cost:,.0f}원"
-           + (f" | ⚠ 재고 부족 {len(alerts)}건" if alerts else ""))
-    return True, msg, alerts
-
-
-def _append_sales_log(menu_name, servings, branch, sale_price, cost, today):
-    """sales_log.csv 에 판매 1건 추가."""
     try:
-        df = robust_read_csv(SALES_LOG_FILE)
-        cols = ['Date', 'Branch', 'Menu', 'Servings', 'SalePrice', 'FoodCost', 'Margin', 'MarginRate']
-        if df.empty:
-            df = pd.DataFrame(columns=cols)
-        margin      = round(sale_price - cost, 1)
-        margin_rate = round((margin / sale_price * 100), 1) if sale_price > 0 else 0
-        new_row = pd.DataFrame([[today, branch, menu_name, servings,
-                                 sale_price, cost, margin, margin_rate]], columns=cols)
-        df = pd.concat([df, new_row], ignore_index=True)
-        df.to_csv(SALES_LOG_FILE, index=False, encoding='utf-8-sig')
-    except Exception as e:
-        print(f"sales_log 저장 오류: {e}")
+        with file_lock(DATA_FILE):
+            # Idempotency: a repeated reference id means this sale is already
+            # recorded, so return the previous outcome rather than repeating it.
+            if ref_id:
+                existing = normalize_table(
+                    read_csv_safe(SALES_LOG_FILE), SALES_LOG_COLUMNS
+                )
+                if not existing.empty and (
+                    existing["RefId"].astype(str) == str(ref_id)
+                ).any():
+                    return True, f"이미 처리된 판매입니다 (ref={ref_id}). 중복 차감 없음.", []
+
+            inv = normalize_table(
+                read_csv_safe(DATA_FILE), INVENTORY_COLUMNS, INVENTORY_NUMERIC
+            )
+            hist = normalize_table(
+                read_csv_safe(HISTORY_FILE), HISTORY_COLUMNS, HISTORY_NUMERIC
+            )
+
+            deducted = 0
+            for item in items:
+                if item["type"] != "ingredient":
+                    continue  # prep/zero lines are not stock-tracked
+
+                grams = float(item["qty_g"])
+                stock_name, mask = _resolve_stock_line(inv, branch, item)
+                if mask is None:
+                    continue  # not stocked at this branch -- nothing to deduct
+
+                stock_unit = clean_text(inv.loc[mask, "Unit"].iloc[0])
+                amount = units.convert_grams(grams, stock_unit)
+                if amount is None:
+                    alerts.append(
+                        f"{stock_name}: {units.describe_unit_problem(stock_unit)}"
+                    )
+                    continue
+
+                current = float(inv.loc[mask, "CurrentQty"].iloc[0])
+                minimum = float(inv.loc[mask, "MinQty"].iloc[0])
+                new_qty = current - amount
+                if new_qty < 0 and not config.ALLOW_NEGATIVE_STOCK:
+                    alerts.append(
+                        f"{stock_name}: 재고 부족 (보유 {current:g}{stock_unit}, "
+                        f"필요 {amount:g}{stock_unit}) — 0으로 처리됨"
+                    )
+                    new_qty = 0.0
+
+                inv.loc[mask, "CurrentQty"] = new_qty
+                inv.loc[mask, "Date"] = stamp
+                deducted += 1
+
+                if new_qty <= minimum and minimum > 0:
+                    alerts.append(
+                        f"{stock_name}: 최소 재고 미달 "
+                        f"({new_qty:g}{stock_unit} / 최소 {minimum:g}{stock_unit})"
+                    )
+
+                hist = _append_history_row(
+                    hist,
+                    {"Date": stamp, "Branch": branch,
+                     "Category": clean_text(inv.loc[mask, "Category"].iloc[0]),
+                     "Item": stock_name, "Unit": stock_unit,
+                     "Type": "OUT", "Qty": amount},
+                )
+
+            sales = _build_sales_row(
+                menu_name, servings, branch, sale_price, total_cost, stamp, ref_id
+            )
+
+            atomic_write_csv(inv, DATA_FILE)
+            atomic_write_csv(hist, HISTORY_FILE)
+            atomic_write_csv(sales, SALES_LOG_FILE)
+
+        message = (
+            f"{menu_name} {servings}인분 판매 처리 완료 | "
+            f"식재료 원가 {total_cost:,.0f}원 | {deducted}개 품목 차감"
+        )
+        if alerts:
+            message += f" | ⚠ 확인 필요 {len(alerts)}건"
+        return True, message, alerts
+
+    except Exception as exc:
+        return False, f"판매 처리 실패: {exc}", []
 
 
-def get_sales_summary(branch: str = None, start_date: str = None, end_date: str = None) -> pd.DataFrame:
+def _resolve_stock_line(inv: pd.DataFrame, branch: str, item: dict):
+    """Find the stock line a recipe ingredient refers to.
+
+    A recipe ingredient has two possible names: the name written in the recipe
+    book (``ingredient``, e.g. "닭가슴살 (정육)") and the name it maps to in the
+    costing database (``mapped``, e.g. "가슴 대한"). Shops register stock under
+    whichever name they think of first, so both are tried before giving up --
+    matching only on the costing name meant most deductions silently found
+    nothing and stock never moved.
+
+    Returns ``(matched_name, mask)``, or ``(name, None)`` when not stocked.
     """
-    판매 로그 집계.
-    branch, start_date(YYYY-MM-DD), end_date 필터 옵션.
-    Returns: 집계 DataFrame (없으면 빈 DataFrame)
+    for candidate in (item.get("mapped"), item.get("ingredient")):
+        name = clean_text(candidate)
+        if not name or name == "-":
+            continue
+        mask = _inventory_mask(inv, branch, name)
+        if mask.any():
+            return name, mask
+    return clean_text(item.get("mapped")) or clean_text(item.get("ingredient")), None
+
+
+def _build_sales_row(
+    menu_name: str,
+    servings: int,
+    branch: str,
+    sale_price: float,
+    cost: float,
+    stamp: str,
+    ref_id: Optional[str],
+) -> pd.DataFrame:
+    """Append one row to the sales log frame and return it.
+
+    Caller is responsible for writing it -- keeping the write with the stock
+    write is what makes the sale and the deduction atomic together.
     """
-    df = robust_read_csv(SALES_LOG_FILE)
+    df = normalize_table(
+        read_csv_safe(SALES_LOG_FILE), SALES_LOG_COLUMNS, config.SALES_NUMERIC
+    )
+
+    sale_price = float(sale_price or 0)
+    cost = float(cost or 0)
+    margin = round(sale_price - cost, 1)
+    margin_rate = round(margin / sale_price * 100, 1) if sale_price > 0 else 0.0
+
+    new_row = pd.DataFrame(
+        [[stamp, branch, menu_name, int(servings), sale_price, cost,
+          margin, margin_rate, ref_id or ""]],
+        columns=SALES_LOG_COLUMNS,
+    )
+    return pd.concat([df, new_row], ignore_index=True)
+
+
+def get_sales_summary(
+    branch: Optional[str] = None,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+) -> pd.DataFrame:
+    """Sales log, optionally filtered by branch and date range.
+
+    Dates are compared as real dates rather than strings, so a mixed-format
+    log (``2026-08-01`` alongside ``2026/8/1``) still filters correctly.
+    """
+    df = normalize_table(
+        read_csv_safe(SALES_LOG_FILE), SALES_LOG_COLUMNS, config.SALES_NUMERIC
+    )
     if df.empty:
-        return pd.DataFrame()
+        return df
+
     if branch:
-        df = df[df['Branch'] == branch]
-    if start_date:
-        df = df[df['Date'] >= start_date]
-    if end_date:
-        df = df[df['Date'] <= end_date]
-    return df
+        df = df[df["Branch"].astype(str) == str(branch)]
+
+    if start_date or end_date:
+        parsed = pd.to_datetime(df["Date"], errors="coerce")
+        if start_date:
+            df = df[parsed >= pd.to_datetime(start_date)]
+            parsed = parsed[parsed.index.isin(df.index)]
+        if end_date:
+            df = df[parsed <= pd.to_datetime(end_date)]
+
+    return df.reset_index(drop=True)
 
 
-def get_low_stock_items(branch: str) -> list:
-    """지점별 최소 수량 미달 품목 목록 반환."""
-    inv_df = load_inventory()
-    if inv_df.empty:
+def get_low_stock_items(branch: Optional[str] = None) -> list[dict]:
+    """Items at or below their minimum level.
+
+    Only items with a minimum above zero are reported -- a minimum of 0 means
+    "not tracked", and reporting those buried the real warnings in noise.
+    """
+    inv = load_inventory()
+    if inv.empty:
         return []
-    branch_df = inv_df[inv_df['Branch'] == branch].copy()
-    branch_df['MinQty'] = pd.to_numeric(branch_df['MinQty'], errors='coerce').fillna(0)
-    branch_df['CurrentQty'] = pd.to_numeric(branch_df['CurrentQty'], errors='coerce').fillna(0)
-    low = branch_df[branch_df['CurrentQty'] <= branch_df['MinQty']]
-    return low[['Item', 'Category', 'CurrentQty', 'MinQty', 'Unit']].to_dict('records')
+
+    if branch:
+        inv = inv[inv["Branch"].astype(str) == str(branch)]
+
+    low = inv[(inv["CurrentQty"] <= inv["MinQty"]) & (inv["MinQty"] > 0)]
+    columns = ["Branch", "Item", "Category", "CurrentQty", "MinQty", "Unit"]
+    return low[columns].to_dict("records")
 
 
-def get_available_menus() -> list:
-    """레시피북에 등록된 전체 메뉴 목록 반환."""
-    recipe_db = robust_read_csv(RECIPE_DB_FILE)
-    if recipe_db.empty:
+def get_available_menus() -> list[str]:
+    """Every menu registered in the recipe book."""
+    recipe_db = read_csv_safe(RECIPE_DB_FILE)
+    if recipe_db.empty or "menu" not in recipe_db.columns:
         return []
-    return sorted(recipe_db['menu'].unique().tolist())
+    menus = {clean_text(m) for m in recipe_db["menu"].tolist()}
+    return sorted(m for m in menus if m)
