@@ -1,16 +1,49 @@
 services:
   - type: web
     name: everest-inventory
-    env: python
-    plan: starter # 디스크 사용을 위해 Starter 플랜 필수
+    runtime: python
+    # A persistent disk requires a paid plan. Without one, BASE_DIR falls back
+    # to the container filesystem and every restart wipes the inventory --
+    # the app shows a prominent warning when that happens.
+    plan: starter
     buildCommand: pip install -r requirements.txt
     startCommand: bash start.sh
+    healthCheckPath: /api/health
+
     envVars:
       - key: PYTHON_VERSION
-        value: "3.10.12"
+        value: "3.11.9"
+
+      - key: ENVIRONMENT
+        value: production
+
+      # Manager login. Set MANAGER_PASSWORD_HASH (preferred) so the plain
+      # password is never stored in the Render dashboard. Generate it with:
+      #   python -m utils.security 'your-password'
+      - key: MANAGER_PASSWORD_HASH
+        sync: false
+
+      # Shared secret with the POS. In production the API refuses to serve
+      # authenticated endpoints until this is set.
       - key: INTERNAL_API_KEY
-        sync: false   # Render 대시보드에서 직접 입력
-    # 영구 저장소 설정 (서버 재시작 시 데이터 보존)
+        sync: false
+
+      # Comma-separated browser origins allowed to call the API, e.g.
+      #   https://pos.example.com,https://admin.example.com
+      - key: API_ALLOWED_ORIGINS
+        sync: false
+
+      # Google Drive receipt upload (optional).
+      - key: GOOGLE_KEY_JSON
+        sync: false
+      - key: DRIVE_FOLDER_ID
+        sync: false
+
+      - key: SESSION_TIMEOUT
+        value: "1800"
+
+    # Persistent storage. config.py resolves BASE_DIR to /data when this is
+    # mounted, and both the UI and the POS API then share the same files.
     disk:
       name: inventory-data
       mountPath: /data
