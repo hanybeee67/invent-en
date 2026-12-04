@@ -1,0 +1,4 @@
+# 표준 라이브러리(tkinter, imaplib, sqlite3)만으로 동작합니다.
+# 아래는 선택 사항입니다.
+pytest          # 테스트 실행용
+pyinstaller     # .exe 로 만들 때만 필요

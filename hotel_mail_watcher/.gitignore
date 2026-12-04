@@ -1,0 +1,5 @@
+config.ini
+*.db
+build/
+dist/
+*.spec
