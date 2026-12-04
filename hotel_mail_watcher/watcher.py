@@ -43,7 +43,7 @@ class Settings:
 def load_settings(path: Path | None = None) -> Settings:
     path = path or BASE_DIR / "config.ini"
     cp = configparser.ConfigParser()
-    cp.read(path, encoding="utf-8")
+    cp.read(path, encoding="utf-8-sig")  # 메모장 BOM 저장 대응
     g = lambda s, k, d="": cp.get(s, k, fallback=d).strip()  # noqa: E731
 
     otas = {k: list(v) for k, v in rp.DEFAULT_OTAS.items()}
