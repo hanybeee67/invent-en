@@ -1,0 +1,46 @@
+name: Naver mail -> Gmail
+
+on:
+  schedule:
+    # GitHub 시간은 UTC 기준. 23:07 UTC = 한국 08:07, 11:07 UTC = 한국 20:07
+    - cron: "7 23,11 * * *"
+  workflow_dispatch: {}   # Actions 탭에서 "Run workflow"로 바로 실행 가능
+
+concurrency:
+  group: naver-to-gmail
+  cancel-in-progress: false
+
+jobs:
+  forward:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # 지난번에 어디까지 옮겼는지 기록(state.json)을 불러옵니다.
+      - name: Restore state
+        uses: actions/cache/restore@v4
+        with:
+          path: mail_forwarder/state.json
+          key: naver-state-${{ github.run_id }}
+          restore-keys: naver-state-
+
+      - name: Forward new mail
+        env:
+          NAVER_USER: ${{ secrets.NAVER_USER }}
+          NAVER_PASSWORD: ${{ secrets.NAVER_PASSWORD }}
+          GMAIL_USER: ${{ secrets.GMAIL_USER }}
+          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+        run: python mail_forwarder/naver_to_gmail.py
+
+      # 실패하더라도 그때까지 옮긴 위치는 저장해서 중복 전달을 막습니다.
+      - name: Save state
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: mail_forwarder/state.json
+          key: naver-state-${{ github.run_id }}

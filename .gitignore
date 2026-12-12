@@ -33,3 +33,4 @@ uploads/
 
 # Auth Tokens
 token.json
+mail_forwarder/state.json
